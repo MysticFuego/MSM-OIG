@@ -249,6 +249,31 @@ class MsmTests(unittest.TestCase):
         trio = sorted((p.x, p.y) for p in placed if p.trio)
         self.assertEqual(trio, [(0, 0), (0, 2), (2, 2)])
 
+    def test_trio_retile_moves_monsters_together(self):
+        # three 3x3s spread along a strip with 1x1s between: labelling alone finds
+        # no trio; laying the strip out again does, on the same tiles
+        from msm.config import Kind
+        from msm.grid import Height
+        from msm.solver import Placement, _finish_trios, _trio_retile
+        grid = load_grid(self.csv)
+        height = Height(grid, find_axis(grid))
+        big = [Placement(x, 0, 3, "collection 3x3", "collection") for x in (0, 6, 12)]
+        small = [Placement(x, y, 1, "collection 1x1", "collection") for x in (3, 4, 5, 9, 10, 11) for y in range(3)]
+        wall = Placement(15, 0, 1, "Wall", "structure", locked=True)
+        kinds = [Kind("collection 3x3", "collection", 3, 3), Kind("collection 1x1", "collection", 1, 18),
+                 Kind("Wall", "structure", 1, 1, back=True)]
+        layout = big + small + [wall]
+        _, formed = _finish_trios(layout, {3: 1}, height, 2, gap=0)
+        self.assertEqual(formed, {3: (0, 1)})
+        placed, trios = _trio_retile(layout, kinds, height, 0.3, {3: 1}, formed, 0, 2, cap=20)
+        self.assertEqual(trios, {3: 1})
+        self.assertIn(wall, placed)  # structures stay put
+        tiles = sorted((x + dx, y + dy) for x, y, s in ((p.x, p.y, p.s) for p in placed)
+                       for dx in range(s) for dy in range(s))
+        self.assertEqual(tiles, sorted((x + dx, y + dy) for x, y, s in ((p.x, p.y, p.s) for p in layout)
+                                       for dx in range(s) for dy in range(s)))  # same tiles, none twice
+        self.assertEqual(_finish_trios(placed, {3: 1}, height, 2, gap=0)[1], {3: (1, 1)})
+
     def test_trios_in_a_full_solve(self):
         catalog = [{"name": "Big", "size": 2, "income": 10}]
         layout = self.solve(catalog=catalog, beds=2, structures={1: 2}, monsters={3: 3, 2: 6, 1: 3},

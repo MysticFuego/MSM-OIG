@@ -50,6 +50,9 @@ AUTO_MAX_WORKERS = 8
 SYMMETRIC_PASS_MAX = 60     # cap on each "every structure mirrored" attempt
 BAND_STAGE_MAX = 60         # cap on the quick back-band maximise (only the all-spots search proves anything)
 SIDE_STEP_MAX = 30          # cap on naming structures and choosing trios
+TRIO_RETILE_MAX = 150       # cap on re-laying the collection to fit missing trios ...
+TRIO_STEP_MAX = 75          # ... each one more trio tried gets at most this long ...
+TRIO_RETILE_PATIENCE = 10   # ... and, once found, stops after this many seconds without a tidier layout
 # Structures aim for the back part of the island: the "every structure
 # mirrored" attempt and the arrange step try these spots first (speed). The
 # spots step 1 and the mirror step used, and their mirrors, are always added.
@@ -196,8 +199,9 @@ def solve(island: Island, *, time_limit: float | None = None, arrange_time_limit
     res = _arrange(grid, height, front, skinds, spools, slocks, structures, axis, out.mirrored, layout,
                    limit, workers)
     out.seconds["arrange"] = time.time() - t_arr
+    arrange_bound = None
     if res is not None:
-        layout, out.arrange_gap = res
+        layout, out.arrange_gap, arrange_bound = res
         say(f"arranged ({out.arrange_gap:.1%} from the solver's bound) | {out.seconds['arrange']:.1f}s")
     else:
         say(f"arrange found nothing in time; keeping the previous layout | {out.seconds['arrange']:.1f}s")
@@ -209,8 +213,27 @@ def solve(island: Island, *, time_limit: float | None = None, arrange_time_limit
     wanted = {int(s): int(n) for s, n in island.trios.items() if int(n) > 0}
     if wanted:
         out.trio_gap = trio_gap
-        layout, out.trios = _finish_trios(layout, wanted, height, workers, back={k.name for k in kinds if k.back},
-                                          gap=out.trio_gap, cap=side_cap())
+        back = {k.name for k in kinds if k.back}
+        labelled, out.trios = _finish_trios(layout, wanted, height, workers, back=back, gap=trio_gap, cap=side_cap())
+        if any(f < w for f, w in out.trios.values()):
+            # re-lay just the collection so the missing trios fit (structures and
+            # extras stay put, so income and symmetry don't change)
+            t_tr = time.time()
+            cap = TRIO_RETILE_MAX if left() is None else min(TRIO_RETILE_MAX, left())
+            res = _trio_retile(layout, skinds, height, front, wanted, out.trios, trio_gap, workers, cap)
+            out.seconds["trios"] = time.time() - t_tr
+            before = out.trios
+            if res is not None:
+                again, found = _finish_trios(res[0], wanted, height, workers, back=back, gap=trio_gap,
+                                             cap=side_cap())
+                if all(found[s][0] >= out.trios[s][0] for s in wanted) and found != out.trios:
+                    layout, labelled, out.trios = res[0], again, found
+            gained = sum(f for f, _ in out.trios.values()) - sum(f for f, _ in before.values())
+            say(f"re-laid the collection: {gained} more trio{'s' * (gained != 1)} | {out.seconds['trios']:.1f}s")
+        layout = labelled
+        if arrange_bound is not None:  # the trio step may have moved monsters: measure again
+            value = _arrange_value(layout, skinds, height, front)
+            out.arrange_gap = max(0.0, (arrange_bound - value) / max(1.0, abs(value)))
         say("trios kept together: " + ", ".join(f"{s}x{s} {f}/{w}" for s, (f, w) in sorted(out.trios.items(),
                                                                                        reverse=True)))
 
@@ -822,7 +845,13 @@ def _arrange(grid, height, front, skinds, spools, slocks, structures, axis, mirr
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None
     obj, bound = solver.ObjectiveValue(), solver.BestObjectiveBound()
-    return _extract(solver, v, skinds, slocks), max(0.0, (bound - obj) / max(1.0, abs(obj)))
+    return _extract(solver, v, skinds, slocks), max(0.0, (bound - obj) / max(1.0, abs(obj))), bound
+
+
+def _arrange_value(layout, kinds, height, front) -> int:
+    """The arrange objective of a layout (see _preference)."""
+    by_name = {k.name: k for k in kinds}
+    return sum(_preference(by_name[p.kind], height, front, p.x, p.y) for p in layout)
 
 
 # --------------------------------------------------------------------------- #
@@ -886,6 +915,107 @@ def _choose_trios(pieces, want, preferred=None, workers=8, gap=0, cap=SIDE_STEP_
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return []
     return [tr for tr, var in t.items() if solver.Value(var)]
+
+
+def _trio_retile(layout, kinds, height, front, wanted, formed, gap, workers, cap):
+    """
+    Lay the movable monsters out again on the tiles they cover now, so that
+    more trios of collection monsters fit (see close), and best by the
+    arrange preference after that. Structures and locked pieces never move,
+    so income and symmetry stay the same. First only the monsters in front
+    move; if that leaves trios missing, the back-pulled extras may move too.
+    formed: {size: (trios, wanted)} from _finish_trios. Missing trios are
+    added one at a time, biggest size first, until one more can't be found
+    in time (each try gets TRIO_STEP_MAX, all of them together `cap`).
+    Returns (placements, {size: trios}) of the last success, or None.
+    """
+    t0 = time.time()
+    by_name = {k.name: k for k in kinds}
+    coll = {k.size: k.name for k in kinds if k.group == "collection" and k.size in wanted and k.count}
+    target = {s: formed[s][0] for s in coll}
+    most = {s: min(formed[s][1], by_name[n].count // 3) for s, n in coll.items()}
+    best = None
+    for loose in (False, True):
+        current = layout if best is None else best
+        free = [p for p in current if p.group != "structure" and not p.locked and (loose or not by_name[p.kind].back)]
+        fixed = [p for p in current if p not in free]
+        counts = defaultdict(int)
+        for p in free:
+            counts[p.kind] += 1
+        region = {q for p in free for q in square(p.x, p.y, p.s)}
+
+        def attempt(hint, limit):
+            m = cp_model.CpModel()
+            v, cover = {}, defaultdict(list)
+            for name in counts:
+                sz = by_name[name].size
+                v[name] = {(x, y): m.NewBoolVar("") for x, y in region if all(q in region for q in square(x, y, sz))}
+                m.Add(sum(v[name].values()) == counts[name])
+                for pos, var in v[name].items():
+                    for q in square(*pos, sz):
+                        cover[q].append(var)
+            for q in region:
+                m.AddExactlyOne(cover[q])
+            for s, name in coll.items():
+                if target[s] and name in v:
+                    m.Add(sum(_trio_vars(m, v[name], s, gap)) >= target[s])
+            m.Maximize(sum(_preference(by_name[name], height, front, x, y) * var
+                           for name, vm in v.items() for (x, y), var in vm.items()))
+            _hint(m, v, hint)  # the last layout: one trio short, but a good start
+            solver, status, _ = _run(m, limit, workers, patience=TRIO_RETILE_PATIENCE)
+            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                return None
+            return fixed + [Placement(x, y, by_name[name].size, name, by_name[name].group)
+                            for name, vm in v.items() for (x, y), var in vm.items() if solver.Value(var)]
+
+        for s in sorted(coll, reverse=True):
+            while target[s] < most[s]:
+                limit = min(TRIO_STEP_MAX, cap - (time.time() - t0))
+                if limit < 1:
+                    break
+                target[s] += 1
+                placed = attempt(best or layout, limit)
+                if placed is None:
+                    target[s] -= 1
+                    break
+                best = placed
+        if target == most:
+            break
+    return None if best is None else (best, dict(target))
+
+
+def _trio_vars(m, vm, s, gap):
+    """
+    One bool per spot of `vm` (a kind's placement variables): "the middle of
+    a trio is here", with two more of the kind close to it (see close); every
+    square is in at most one trio.
+    """
+    probe = Placement(0, 0, s, "", "")
+    reach = s + max(gap, 0)
+    offsets = [(dx, dy) for dx in range(-reach, reach + 1) for dy in range(-reach, reach + 1)
+               if (abs(dx) >= s or abs(dy) >= s) and close(probe, Placement(dx, dy, s, "", ""), gap)]
+    mids, joined = [], defaultdict(list)
+    for (x, y), var in vm.items():
+        near = [vm[x + dx, y + dy] for dx, dy in offsets if (x + dx, y + dy) in vm]
+        if len(near) < 2:
+            continue
+        mid = m.NewBoolVar("")
+        m.AddImplication(mid, var)
+        links = []
+        for other in near:
+            lk = m.NewBoolVar("")
+            m.AddImplication(lk, mid)
+            m.AddImplication(lk, other)
+            links.append(lk)
+        for lk, (dx, dy) in zip(links, [o for o in offsets if (x + o[0], y + o[1]) in vm]):
+            joined[x + dx, y + dy].append(lk)
+        m.Add(sum(links) == 2 * mid)
+        joined[x, y].append(mid)
+        mids.append(mid)
+    for parts in joined.values():
+        if len(parts) > 1:
+            m.AddAtMostOne(parts)
+    return mids
 
 
 def _finish_trios(layout, wanted, height, workers, back=frozenset(), gap=0, cap=SIDE_STEP_MAX):
