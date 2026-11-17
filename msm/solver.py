@@ -931,6 +931,7 @@ def _trio_retile(layout, kinds, height, front, wanted, formed, gap, workers, cap
     """
     t0 = time.time()
     by_name = {k.name: k for k in kinds}
+    back = {k.name for k in kinds if k.back}
     coll = {k.size: k.name for k in kinds if k.group == "collection" and k.size in wanted and k.count}
     target = {s: formed[s][0] for s in coll}
     most = {s: min(formed[s][1], by_name[n].count // 3) for s, n in coll.items()}
@@ -944,7 +945,7 @@ def _trio_retile(layout, kinds, height, front, wanted, formed, gap, workers, cap
             counts[p.kind] += 1
         region = {q for p in free for q in square(p.x, p.y, p.s)}
 
-        def attempt(hint, limit):
+        def model(goal):
             m = cp_model.CpModel()
             v, cover = {}, defaultdict(list)
             for name in counts:
@@ -956,17 +957,37 @@ def _trio_retile(layout, kinds, height, front, wanted, formed, gap, workers, cap
                         cover[q].append(var)
             for q in region:
                 m.AddExactlyOne(cover[q])
+            # only the sizes being raised get the rule (much faster); the
+            # others are checked by labelling afterwards (see attempt)
             for s, name in coll.items():
-                if target[s] and name in v:
+                if target[s] > formed[s][0] and name in v:
                     m.Add(sum(_trio_vars(m, v[name], s, gap)) >= target[s])
-            m.Maximize(sum(_preference(by_name[name], height, front, x, y) * var
-                           for name, vm in v.items() for (x, y), var in vm.items()))
-            _hint(m, v, hint)  # the last layout: one trio short, but a good start
-            solver, status, _ = _run(m, limit, workers, patience=TRIO_RETILE_PATIENCE)
-            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                return None
+            if goal:
+                m.Maximize(sum(_preference(by_name[name], height, front, x, y) * var
+                               for name, vm in v.items() for (x, y), var in vm.items()))
+            return m, v
+
+        def placements(solver, v):
             return fixed + [Placement(x, y, by_name[name].size, name, by_name[name].group)
                             for name, vm in v.items() for (x, y), var in vm.items() if solver.Value(var)]
+
+        def attempt(limit):
+            """First any layout with the trios (fast), then the tidiest one near it."""
+            t1 = time.time()
+            m, v = model(goal=False)
+            solver, status, _ = _run(m, limit, workers)
+            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                return None
+            found = placements(solver, v)
+            m, v = model(goal=True)
+            _hint(m, v, found)
+            solver, status, _ = _run(m, max(5.0, limit - (time.time() - t1)), workers, patience=TRIO_RETILE_PATIENCE)
+            if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                found = placements(solver, v)
+            # no size may lose trios it had
+            _, got = _finish_trios(found, wanted, height, workers, back=back, gap=gap, cap=SIDE_STEP_MAX)
+            return found if all(got[s][0] >= min(target.get(s, 0), got[s][1]) and got[s][0] >= formed[s][0]
+                                for s in got) else None
 
         for s in sorted(coll, reverse=True):
             while target[s] < most[s]:
@@ -974,7 +995,7 @@ def _trio_retile(layout, kinds, height, front, wanted, formed, gap, workers, cap
                 if limit < 1:
                     break
                 target[s] += 1
-                placed = attempt(best or layout, limit)
+                placed = attempt(limit)
                 if placed is None:
                     target[s] -= 1
                     break
