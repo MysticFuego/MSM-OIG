@@ -13,6 +13,8 @@ Island settings, as written in the notebook's ISLANDS cell.
         "fill": 2,                        # fill mode only: size of the fill squares
         "locked": [ {lock}, ... ],        # pieces pinned to a cell (see Lock)
         "flip_up": False,                 # True if the 'in-game up' arrow points the wrong way
+        "back": [4],                      # collection sizes that sit at the back with the extras
+                                          #   (default: the 4x4s; [] = every size in front)
     }
 
 Instead of "individuals", "monsters" can give the whole collection by size,
@@ -71,6 +73,7 @@ class Island:
     locked: list = field(default_factory=list)
     flip_up: bool = False
     trios: dict = field(default_factory=dict)
+    back: list | tuple = (4,)  # collection sizes pulled to the back with the extras
 
     @classmethod
     def from_dict(cls, name: str, d: dict) -> "Island":
@@ -114,8 +117,9 @@ class Island:
             for s, n in self.individuals.items():
                 s = _size(s, "individuals")
                 collection[s] = collection.get(s, 0) + _count(n, "individuals")
+        back = {_size(s, "back") for s in self.back}
         for s in sorted(collection, reverse=True):
-            kinds.append(Kind(f"collection {s}x{s}", "collection", s, collection[s]))
+            kinds.append(Kind(f"collection {s}x{s}", "collection", s, collection[s], back=s in back))
 
         if self.beds is not None and not self.catalog:
             warnings.warn(f"{self.name}: 'beds' is ignored without a 'catalog' (fill mode).", stacklevel=3)

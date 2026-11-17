@@ -305,6 +305,15 @@ class MsmTests(unittest.TestCase):
         layout = self.solve(monsters={}, trios={2: 1}, individuals={2: 1, 1: 3})
         self.assertEqual(sum(p.s == 2 and p.group == "collection" for p in layout.placements), 4)
 
+    def test_collection_4x4_sits_at_the_back_by_default(self):
+        def back(**settings):
+            return {k.size: k.back for k in msm.Island.from_dict("T", settings).kinds(100) if k.group == "collection"}
+        self.assertEqual(back(individuals={4: 2, 2: 3}), {4: True, 2: False})
+        self.assertEqual(back(individuals={4: 2, 2: 3}, back=[]), {4: False, 2: False})
+        self.assertEqual(back(individuals={4: 2, 2: 3}, back=[2, 4]), {4: True, 2: True})
+        with self.assertRaisesRegex(ValueError, "size must be 1-4"):
+            back(individuals={2: 1}, back=[5])
+
     def test_too_many_trios_rejected(self):
         with self.assertRaisesRegex(ValueError, "trios of 2x2 need 6"):
             self.solve(monsters={2: 4}, trios={2: 2})
